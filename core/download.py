@@ -1,8 +1,22 @@
-from asyncio import Task, TimeoutError, create_task, gather, sleep, to_thread
+import re
+from asyncio import (
+    CancelledError,
+    Lock,
+    Task,
+    TimeoutError,
+    create_task,
+    gather,
+    sleep,
+    to_thread,
+)
 from collections.abc import Callable, Coroutine
+from contextlib import nullcontext
 from functools import wraps
 from pathlib import Path
+from time import monotonic as _monotonic
 from typing import Any, ParamSpec, TypeVar
+from uuid import uuid4
+from weakref import WeakValueDictionary
 
 import aiofiles
 import yt_dlp
@@ -25,6 +39,15 @@ from .utils import LimitedSizeDict, generate_file_name, merge_av, safe_unlink
 
 P = ParamSpec("P")
 T = TypeVar("T")
+
+_BILI_IO_TIMEOUT = 10
+_BILI_RATE_WINDOW = 15
+_BILI_MIN_BYTES_PER_SECOND = 64 * 1024
+_BILI_FULL_RANGE = re.compile(r"bytes 0-(\d+)/(\d+)")
+
+
+class _SlowBiliDownload(ClientError):
+    """A CDN is sending data too slowly to remain the current candidate."""
 
 
 def auto_task(func: Callable[P, Coroutine[Any, Any, T]]) -> Callable[P, Task[T]]:
@@ -75,6 +98,17 @@ class Downloader:
         self.client = ClientSession(
             timeout=ClientTimeout(total=self.cfg.download_timeout)
         )
+        self._bili_cache_locks: WeakValueDictionary[tuple[str, Path], Lock] = (
+            WeakValueDictionary()
+        )
+
+    def bili_cache_lock(self, path: Path, *, merged: bool = False) -> Lock:
+        key = ("merged" if merged else "stream", path)
+        lock = self._bili_cache_locks.get(key)
+        if lock is None:
+            lock = Lock()
+            self._bili_cache_locks[key] = lock
+        return lock
 
     async def close(self):
         """关闭网络客户端"""
@@ -88,66 +122,147 @@ class Downloader:
         file_name: str | None = None,
         headers: dict[str, str] | None = None,
         proxy: str | None | object = ...,
+        retry_times: int | None = None,
+        bili_cdn: bool = False,
+        fallback_available: bool = False,
     ) -> Path:
         """流式下载"""
         if not file_name:
             file_name = generate_file_name(url)
         file_path = self.cfg.cache_dir / file_name
+        lock = self.bili_cache_lock(file_path) if bili_cdn else nullcontext()
+        async with lock:
+            return await self._download_stream(
+                url,
+                file_path,
+                headers or self.default_headers,
+                proxy,
+                retry_times,
+                bili_cdn=bili_cdn,
+                fallback_available=fallback_available,
+            )
+
+    async def _download_stream(
+        self,
+        url: str,
+        file_path: Path,
+        headers: dict[str, str],
+        proxy: str | None | object,
+        retry_times: int | None,
+        *,
+        bili_cdn: bool,
+        fallback_available: bool,
+    ) -> Path:
         # 如果文件存在，则直接返回
         if file_path.exists():
             return file_path
-        headers = headers or self.default_headers
-        retries = self.cfg.download_retry_times
+        retries = (
+            self.cfg.download_retry_times
+            if retry_times is None
+            else max(0, int(retry_times))
+        )
+        request_options = {}
+        if fallback_available:
+            request_options["timeout"] = ClientTimeout(
+                total=self.cfg.download_timeout,
+                connect=_BILI_IO_TIMEOUT,
+                sock_connect=_BILI_IO_TIMEOUT,
+                sock_read=_BILI_IO_TIMEOUT,
+            )
         for attempt in range(retries + 1):
+            target = (
+                file_path.with_name(f".{file_path.name}.{uuid4().hex}.part")
+                if bili_cdn
+                else file_path
+            )
             try:
                 async with self.client.get(
-                    url, headers=headers, allow_redirects=True, proxy=proxy
+                    url, headers=headers, allow_redirects=True, proxy=proxy, **request_options
                 ) as response:
                     if response.status >= 400:
                         raise ClientError(f"HTTP {response.status} {response.reason}")
                     content_length = response.content_length
+                    partial_response = bili_cdn and response.status == 206
+                    if partial_response:
+                        content_range = _BILI_FULL_RANGE.fullmatch(
+                            response.headers.get("Content-Range", "")
+                        )
+                        if not content_range:
+                            raise ClientError("Incomplete HTTP range")
+                        end, size = map(int, content_range.groups())
+                        if end + 1 != size or content_length not in (None, size):
+                            raise ClientError("Incomplete HTTP range")
+                        content_length = size
                     max_bytes = self.max_size * 1024 * 1024
 
                     if content_length == 0:
-                        logger.warning(f"媒体 url: {url}, 大小为 0, 取消下载")
+                        logger.warning("媒体大小为 0, 取消下载")
                         raise ZeroSizeException
                     if content_length and content_length > max_bytes:
                         logger.warning(
-                            f"媒体 url: {url} 大小 {content_length / 1024 / 1024:.2f} MB 超过 {self.max_size} MB, 取消下载"
+                            f"媒体大小 {content_length / 1024 / 1024:.2f} MB 超过 {self.max_size} MB, 取消下载"
                         )
                         raise SizeLimitException
 
                     downloaded = 0
-                    with self.get_progress_bar(file_name, content_length) as bar:
-                        async with aiofiles.open(file_path, "wb") as file:
+                    window_start = _monotonic() if fallback_available else 0
+                    window_bytes = 0
+                    with self.get_progress_bar(file_path.name, content_length) as bar:
+                        async with aiofiles.open(target, "wb") as file:
                             async for chunk in response.content.iter_chunked(
                                 1024 * 1024
                             ):
                                 downloaded += len(chunk)
                                 if downloaded > max_bytes:
                                     raise SizeLimitException
+                                if fallback_available and (
+                                    content_length is None or downloaded < content_length
+                                ):
+                                    now = _monotonic()
+                                    elapsed = now - window_start
+                                    if elapsed >= _BILI_RATE_WINDOW:
+                                        rate = (downloaded - window_bytes) / elapsed
+                                        if rate < _BILI_MIN_BYTES_PER_SECOND:
+                                            raise _SlowBiliDownload()
+                                        window_start, window_bytes = now, downloaded
                                 await file.write(chunk)
                                 bar.update(len(chunk))
 
                     if downloaded == 0:
-                        logger.warning(f"媒体 url: {url}, 实际大小为 0, 取消下载")
+                        logger.warning("媒体实际大小为 0, 取消下载")
                         raise ZeroSizeException
-                    if content_length and downloaded < content_length:
+                    if content_length and (
+                        downloaded < content_length
+                        or (partial_response and downloaded != content_length)
+                    ):
                         raise ClientError(
                             f"HTTP payload incomplete {downloaded}/{content_length}"
                         )
 
+                if bili_cdn:
+                    target.replace(file_path)
                 return file_path
             except (ZeroSizeException, SizeLimitException):
-                await safe_unlink(file_path)
+                if not bili_cdn:
+                    await safe_unlink(file_path)
+                raise
+            except CancelledError:
+                if not bili_cdn:
+                    await safe_unlink(file_path)
                 raise
             except (ClientError, TimeoutError) as exc:
-                await safe_unlink(file_path)
+                if not bili_cdn:
+                    await safe_unlink(file_path)
                 if attempt < retries:
                     await sleep(1 + attempt)
                     continue
-                logger.exception(f"下载失败 | url: {url}, file_path: {file_path}")
+                logger.warning(f"媒体下载失败 ({type(exc).__name__})")
+                if bili_cdn:
+                    raise DownloadException("媒体下载失败") from None
                 raise DownloadException("媒体下载失败") from exc
+            finally:
+                if bili_cdn:
+                    await safe_unlink(target)
         raise DownloadException("媒体下载失败")
 
     @staticmethod
