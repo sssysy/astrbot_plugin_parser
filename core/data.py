@@ -167,6 +167,8 @@ class SendGroup:
     contents: list[MediaContent] = field(default_factory=list)
     force_merge: bool | None = None
     render_card: bool | None = None
+    merge_only_in_qq_group: bool = False
+    """仅在 QQ 群按转发阈值合并，其他会话仍发送普通消息。"""
 
 
 @dataclass(repr=False, slots=True)

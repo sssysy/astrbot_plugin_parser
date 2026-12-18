@@ -612,7 +612,8 @@ class PixivParser(BaseParser):
                 SendGroup(
                     contents=content_contents,
                     render_card=False,
-                    force_merge=False,
+                    force_merge=None if len(content_contents) > 1 else False,
+                    merge_only_in_qq_group=len(content_contents) > 1,
                 )
             )
 
