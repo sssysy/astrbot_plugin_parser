@@ -1,6 +1,7 @@
 import json
 import re
 from typing import Any, ClassVar
+from urllib.parse import urlsplit
 
 from msgspec import Struct, convert, field
 
@@ -48,7 +49,6 @@ class XHSParser(BaseParser):
         url = f"https://{searched.group(0)}"
         return await self.parse_with_redirect(url, self.ios_headers)
 
-    # https://www.xiaohongshu.com/discovery/item/68e8e3fa00000000030342ec?app_platform=android&ignoreEngage=true&app_version=9.6.0&share_from_user_hidden=true&xsec_source=app_share&type=normal&xsec_token=CBW9rwIV2qhcCD-JsQAOSHd2tTW9jXAtzqlgVXp6c52Sw%3D&author_share=1&xhsshare=QQ&shareRedId=ODs3RUk5ND42NzUyOTgwNjY3OTo8S0tK&apptime=1761372823&share_id=3b61945239ac403db86bea84a4f15124&share_channel=qq
     @handle(
         "xiaohongshu.com",
         r"(explore|discovery/item)/(?P<query>(?P<xhs_id>[0-9a-zA-Z]+)\?[A-Za-z0-9._%&+=/#@-]+)",
@@ -61,26 +61,21 @@ class XHSParser(BaseParser):
             return await self.parse_explore(f"{xhs_domain}/explore/{query}", xhs_id)
         except Exception as e:
             logger.warning(
-                f"parse_explore failed, error: {e}, fallback to parse_discovery"
+                f"parse_explore failed ({type(e).__name__}), fallback to parse_discovery"
             )
-            return await self.parse_discovery(f"{xhs_domain}/discovery/item/{query}")
+            return await self.parse_discovery(
+                f"{xhs_domain}/discovery/item/{query}", xhs_id
+            )
 
     async def parse_explore(self, url: str, xhs_id: str):
         async with self.session.get(url, headers=self.headers) as resp:
             html = await resp.text()
-            logger.debug(f"url: {resp.url} | status: {resp.status}")
+            note_data = self._state_field(
+                html, str(resp.url), ("note", "noteDetailMap", xhs_id, "note")
+            )
 
-        json_obj = self._extract_initial_state_json(html)
-
-        # ["note"]["noteDetailMap"][xhs_id]["note"]
-        note_data = (
-            json_obj.get("note", {})
-            .get("noteDetailMap", {})
-            .get(xhs_id, {})
-            .get("note", {})
-        )
-        if not note_data:
-            raise ParseException("can't find note detail in json_obj")
+        if not note_data or note_data.get("noteId", xhs_id) != xhs_id:
+            raise ParseException("小红书页面未返回目标笔记")
 
         class Image(Struct):
             urlDefault: str
@@ -138,22 +133,24 @@ class XHSParser(BaseParser):
             contents=contents,
         )
 
-    async def parse_discovery(self, url: str):
+    async def parse_discovery(self, url: str, xhs_id: str | None = None):
+        if xhs_id is None:
+            xhs_id = urlsplit(url).path.rstrip("/").rsplit("/", 1)[-1]
         async with self.session.get(
             url,
             headers=self.ios_headers,
             allow_redirects=True,
         ) as resp:
             html = await resp.text()
+            page = self._state_field(html, str(resp.url), ("noteData",))
 
-        json_obj = self._extract_initial_state_json(html)
-        note_data = json_obj.get("noteData")
-        if not note_data:
-            raise ParseException("can't find noteData in json_obj")
-        preload_data = note_data.get("normalNotePreloadData", {})
-        note_data = note_data.get("data", {}).get("noteData", {})
-        if not note_data:
-            raise ParseException("can't find noteData in noteData.data")
+        preload_data = page.get("normalNotePreloadData", {})
+        data = page.get("data")
+        note_data = data.get("noteData") if isinstance(data, dict) else None
+        if not isinstance(note_data, dict) or not note_data:
+            raise ParseException("小红书页面未返回目标笔记")
+        if note_data.get("noteId", xhs_id) != xhs_id:
+            raise ParseException("小红书页面未返回目标笔记")
 
         class Image(Struct):
             url: str
@@ -213,14 +210,64 @@ class XHSParser(BaseParser):
             timestamp=note_data.time // 1000,
         )
 
-    def _extract_initial_state_json(self, html: str) -> dict[str, Any]:
-        pattern = r"window\.__INITIAL_STATE__=(.*?)</script>"
-        matched = re.search(pattern, html)
-        if not matched:
-            raise ParseException("小红书分享链接失效或内容已删除")
+    @staticmethod
+    def _state_field(html: str, url: str, path: tuple[str, ...]) -> dict[str, Any]:
+        """只读取笔记所在对象，忽略其他模块中的 JavaScript 表达式。"""
+        if urlsplit(url).path.rstrip("/") in ("/login", "/website-login"):
+            raise ParseException("小红书要求登录后查看笔记")
 
-        json_str = matched.group(1).replace("undefined", "null")
-        return json.loads(json_str)
+        start = re.search(r"window\.__INITIAL_STATE__\s*=", html)
+        end = html.find("</script>", start.end()) if start else -1
+        if not start or end < 0:
+            raise ParseException("小红书页面缺少笔记数据")
+
+        state = html[start.end() : end]
+        # 跟踪对象层级，完整跳过字符串，避免把描述或推荐列表当成当前笔记。
+        stack = []
+        key = ""
+        for token in _STATE_TOKEN.finditer(state):
+            value = token[0]
+            if token["key"]:
+                key = value[1 : value.rfind('"')]
+            elif value in ("}", "]"):
+                if not stack:
+                    break
+                stack.pop()
+                if not stack:
+                    break
+            elif value in ("{", "["):
+                stack.append(key)
+                key = ""
+                if value == "{" and stack == ["", *path]:
+                    return _decode_object(state, token.start())
+        raise ParseException("小红书页面未返回目标笔记数据")
+
+
+_STRING = r'"[^"\\]*(?:\\.[^"\\]*)*"'
+_STATE_TOKEN = re.compile(_STRING + r"(?P<key>\s*:)?|[{}\[\]]")
+_JS_LITERAL = re.compile(
+    _STRING + r"|\bundefined\b|\bnew\s+Set\s*\(\s*(?:\[\s*\]\s*)?\)"
+)
+
+
+def _decode_object(state: str, offset: int) -> dict[str, Any]:
+    decoder = json.JSONDecoder()
+    try:
+        # raw_decode 在目标对象末尾停止，不要求剩余页面状态是合法 JSON。
+        return decoder.raw_decode(state, offset)[0]
+    except (ValueError, RecursionError):
+        pass
+
+    # 仅处理目标对象内部常见的 JS 字面量，保留正文、标题和 URL 内的同名文本。
+    def normalize(match: re.Match[str]) -> str:
+        if match[0].startswith('"'):
+            return match[0]
+        return "null" if match[0] == "undefined" else "[]"
+
+    try:
+        return decoder.raw_decode(_JS_LITERAL.sub(normalize, state[offset:]))[0]
+    except (ValueError, RecursionError):
+        raise ParseException("小红书笔记数据格式无法解析") from None
 
 
 class Stream(Struct):
