@@ -21,6 +21,7 @@ from .exception import (
     SizeLimitException,
     ZeroSizeException,
 )
+from .pximg import PximgDownloader
 from .utils import LimitedSizeDict, generate_file_name, merge_av, safe_unlink
 
 P = ParamSpec("P")
@@ -67,6 +68,7 @@ class Downloader:
 
     def __init__(self, config: PluginConfig):
         self.cfg = config
+        self._pximg = PximgDownloader()
         self.max_size = self.cfg.source_max_size
         self.default_headers: dict[str, str] = COMMON_HEADER.copy()
         # 视频信息缓存
@@ -227,6 +229,17 @@ class Downloader:
     ) -> Path:
         if img_name is None:
             img_name = generate_file_name(url, ".jpg")
+        if self._pximg.supports(url):
+            return await self._pximg.download(
+                self.client,
+                url,
+                self.cfg.cache_dir / img_name,
+                headers or self.default_headers,
+                proxy if isinstance(proxy, str) else None,
+                max_bytes=self.max_size * 1024 * 1024,
+                retries=self.cfg.download_retry_times,
+                timeout=self.cfg.download_timeout,
+            )
         return await self.streamd(url, file_name=img_name, headers=headers, proxy=proxy)
 
     async def download_imgs_without_raise(
